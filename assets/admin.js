@@ -980,12 +980,30 @@ function isTestOrder(order) {
   return Boolean(order && (order.isTest === true || /^TEST-\d+$/i.test(String(order.orderNumber || ''))));
 }
 
+function paidQrRevenueEntry(order) {
+  const payment = order?.payment || {};
+  if (payment.method !== 'qr' || payment.paid !== true) return null;
+  const paidAt = String(payment.paidAt || (order.timeline || []).slice().reverse().find(item => item?.type === 'payment' && item?.paid)?.at || '');
+  const paidAmount = Number(payment.paidAmount);
+  const amount = Number.isFinite(paidAmount) && paidAmount > 0 ? paidAmount : Number(order.total || 0);
+  if (!paidAt || !(amount > 0)) return null;
+  return {orderId:order.id, at:paidAt, amount, items:order.items || [], order};
+}
+
 function orderRevenueEntries(order) {
-  if (!order || isTestOrder(order)) return [];
+  if (!order || isTestOrder(order) || order.status === 'Zrušeno') return [];
+
+  // Převod se eviduje v okamžiku skutečného přijetí na účet. Při pozdějším
+  // vyzvednutí se proto už stejná objednávka nepřičítá podruhé.
+  const paidQrEntry = paidQrRevenueEntry(order);
+  if (paidQrEntry) return [paidQrEntry];
 
   if (!order.splitOrder) {
-    return order.fulfilledAt
-      ? [{ orderId: order.id, at: order.fulfilledAt, amount: Number(order.total || 0), items: order.items || [], order }]
+    // Starší ručně zapsané objednávky mohou mít stav „Vyzvednuto“, ale nemají
+    // uložený čas vyzvednutí. V takovém případě je správným datem termín objednávky.
+    const fulfilledAt = order.fulfilledAt || (order.status === 'Vyzvednuto' ? order.pickup : '');
+    return fulfilledAt
+      ? [{ orderId: order.id, at: fulfilledAt, amount: Number(order.total || 0), items: order.items || [], order }]
       : [];
   }
 
@@ -993,20 +1011,23 @@ function orderRevenueEntries(order) {
   const preorderItems = (order.items || []).filter(item => productById(item.productId)?.preorder);
   const entries = [];
 
-  if (order.regularFulfilledAt && regularItems.length) {
+  const regularFulfilledAt = order.regularFulfilledAt || (order.regularStatus === 'Vyzvednuto' ? order.pickup : '');
+  const preorderFulfilledAt = order.preorderFulfilledAt || (order.preorderStatus === 'Vyzvednuto' ? order.preorderPickup : '');
+
+  if (regularFulfilledAt && regularItems.length) {
     entries.push({
       orderId: order.id,
-      at: order.regularFulfilledAt,
+      at: regularFulfilledAt,
       amount: regularItems.reduce((sum, item) => sum + Number(item.qty || 0) * Number(item.price || 0), 0),
       items: regularItems,
       order
     });
   }
 
-  if (order.preorderFulfilledAt && preorderItems.length) {
+  if (preorderFulfilledAt && preorderItems.length) {
     entries.push({
       orderId: order.id,
-      at: order.preorderFulfilledAt,
+      at: preorderFulfilledAt,
       amount: preorderItems.reduce((sum, item) => sum + Number(item.qty || 0) * Number(item.price || 0), 0),
       items: preorderItems,
       order
@@ -1153,12 +1174,16 @@ document.addEventListener('click', event => {
   button.disabled = true;
   post('markBankPayment', {id:order.id, expectedTotal:order.total}, data => {
     button.disabled = false;
-    if (data.ok && Array.isArray(data.orders)) {
+    if (!data.ok) return alert(data.message || 'Platbu se nepodařilo potvrdit.');
+    if (Array.isArray(data.orders)) {
       orders = data.orders;
+      renderAll();
       saveAdminCache(currentAdminState());
-      renderOrders();
+    } else if (!applyReturnedOrder(data, order.id)) {
+      loadData(true);
     }
-    alert(data.message || 'Platbu se nepodařilo potvrdit.');
+    setAdminRefreshState(data.message || 'Platba byla označena jako přijatá.');
+    alert(data.message || 'Platba byla označena jako přijatá.');
   });
 });
 
@@ -1247,7 +1272,7 @@ function renderOrders() {
         <div class="actions">
           ${overdueOrderParts(order).length ? `<button class="reminder-button" data-remind-order="${esc(order.id)}">Připomenout</button>` : ""}
           <button class="secondary-button" data-edit-order="${esc(order.id)}">Upravit</button>
-          ${order.status !== 'Zrušeno' && order.payment?.method === 'qr' && (!order.payment?.paid || !order.payment?.emailSent) ? `<button class="secondary-button" data-bank-payment="${esc(order.id)}">${order.payment?.paid ? 'Odeslat potvrzení platby znovu' : isTestOrder(order) ? 'TEST – simulovat zaplacení převodem' : 'Zaplaceno převodem'}</button>` : ''}
+          ${order.status !== 'Zrušeno' && order.payment?.method === 'qr' && (!order.payment?.paid || !order.payment?.emailSent) ? `<button class="secondary-button" data-bank-payment="${esc(order.id)}">${order.payment?.paid ? 'Odeslat potvrzení platby znovu' : isTestOrder(order) ? 'TEST – simulovat zaplacení převodem' : 'Potvrdit přijatý převod'}</button>` : ''}
           <button class="danger-button" data-delete-order="${esc(order.id)}">Smazat</button>
         </div>
       </div>
@@ -1272,8 +1297,8 @@ function renderOrders() {
         <div class="actions"><button class="primary-small" data-save-order="${esc(order.id)}">Uložit změny</button><button class="secondary-button" data-preview-ready="${esc(order.id)}">Náhled e-mailu</button><button class="secondary-button" data-resend-ready="${esc(order.id)}" data-part="regular">Odeslat znovu 1. část</button>${order.splitOrder ? `<button class="secondary-button" data-resend-ready="${esc(order.id)}" data-part="preorder">Odeslat znovu 2. část</button>` : ""}</div>
         <div class="card" style="margin-top:16px">
           <label><span class="field-label">Způsob platby</span><select data-payment-method="${esc(order.id)}" ${order.payment?.paid || order.status === 'Zrušeno' ? 'disabled' : ''}><option value="pickup" ${order.payment?.method !== 'qr' ? 'selected' : ''}>Při vyzvednutí</option><option value="qr" ${order.payment?.method === 'qr' ? 'selected' : ''}>QR platba převodem</option></select></label>
-          <div class="actions" style="margin-top:12px"><button class="primary-small" type="button" data-save-payment-method="${esc(order.id)}" ${order.payment?.paid || order.status === 'Zrušeno' ? 'disabled' : ''}>Uložit způsob platby</button>${order.payment?.method === 'qr' && !order.payment?.paid ? `<button class="secondary-button" type="button" data-show-payment-qr="${esc(order.id)}">Zobrazit QR kód</button><button class="secondary-button" type="button" data-send-payment-qr="${esc(order.id)}" ${order.email && !isTestOrder(order) ? '' : 'disabled'}>Odeslat QR e-mailem</button>` : ''}</div>
-          <div class="meta">Způsob platby se ukládá samostatně. QR e-mail se odešle na adresu uloženou u objednávky${order.email ? ': ' + esc(order.email) : ' (chybí e-mail)'}.</div>
+          <div class="actions" style="margin-top:12px"><button class="primary-small" type="button" data-save-payment-method="${esc(order.id)}" ${order.payment?.paid || order.status === 'Zrušeno' ? 'disabled' : ''}>Uložit způsob platby</button>${order.payment?.method === 'qr' && !order.payment?.paid ? `<button class="secondary-button" type="button" data-show-payment-qr="${esc(order.id)}">Zobrazit QR kód</button><button class="secondary-button" type="button" data-send-payment-qr="${esc(order.id)}" ${order.email && !isTestOrder(order) ? '' : 'disabled'}>Odeslat QR znovu e-mailem</button>` : ''}</div>
+          <div class="meta">Při změně na QR platbu se QR kód odešle automaticky na adresu uloženou u objednávky${order.email ? ': ' + esc(order.email) : ' (chybí e-mail)'}. Po skutečném přijetí platby klikni v kartě objednávky na „Zaplaceno převodem“.</div>
           <div class="card hidden" data-payment-qr-panel="${esc(order.id)}" style="margin-top:12px;text-align:center"></div>
         </div>
       </div>
@@ -1921,6 +1946,31 @@ function renderInsights() {
   const entries = Object.entries(months).sort().slice(-12);
   const max = Math.max(1, ...entries.map(x => x[1]));
   $("#monthlyRevenue").innerHTML = entries.map(([month,total]) => `<div class="bar-row"><span>${esc(month)}</span><div class="bar-track"><i style="width:${Math.round(total/max*100)}%"></i></div><strong>${money(total)}</strong></div>`).join("") || '<div class="empty">Zatím bez dat.</div>';
+
+  const historyRoot = $("#orderHistory");
+  if (historyRoot) {
+    const historyMonths = new Map();
+    valid.forEach(entry => {
+      const month = String(entry.at || "").slice(0, 7);
+      if (!/^\d{4}-\d{2}$/.test(month)) return;
+      const row = historyMonths.get(month) || {total:0, orders:new Set(), entries:[]};
+      row.total += Number(entry.amount || 0);
+      row.orders.add(String(entry.orderId || ""));
+      row.entries.push(entry);
+      historyMonths.set(month, row);
+    });
+    historyRoot.innerHTML = Array.from(historyMonths.entries()).sort((a, b) => b[0].localeCompare(a[0])).map(([month, row]) => {
+      const monthDate = new Date(`${month}-01T12:00:00`);
+      const monthLabel = new Intl.DateTimeFormat("cs-CZ", {month:"long", year:"numeric", timeZone:"Europe/Prague"}).format(monthDate);
+      const label = monthLabel.charAt(0).toUpperCase() + monthLabel.slice(1);
+      const orderRows = row.entries.slice().sort((a, b) => String(b.at || "").localeCompare(String(a.at || ""))).map(entry => {
+        const order = entry.order || {};
+        const date = localDate(String(entry.at || "").slice(0, 10));
+        return `<div class="rank-row"><span><strong>${esc(order.name || "Zákazník")}</strong><small>${esc(date)} · ${esc(order.orderNumber || order.id || "objednávka")}</small></span><strong>${money(entry.amount)}</strong></div>`;
+      }).join("");
+      return `<details><summary><strong>${esc(label)}</strong> · ${row.orders.size} ${row.orders.size === 1 ? "objednávka" : row.orders.size >= 2 && row.orders.size <= 4 ? "objednávky" : "objednávek"} · <strong>${money(row.total)}</strong></summary><div class="bar-list" style="margin-top:10px">${orderRows}</div></details>`;
+    }).join("") || '<div class="empty">Zatím bez započítaných objednávek.</div>';
+  }
 
   const stats = visitStats || { totalVisits: 0, uniqueVisitors: 0, todayVisits: 0, uniqueToday: 0, last30Visits: 0, uniqueLast30: 0, bySource: [], daily: [] };
   const sources = Array.isArray(stats.bySource) ? stats.bySource : [];

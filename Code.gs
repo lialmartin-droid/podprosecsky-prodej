@@ -1390,7 +1390,7 @@ function orderPayment_(order) {
   const paid = Boolean(entry.paid);
   const spd = method === 'qr' && !paid && total > 0 && /^\d{1,10}$/.test(vs)
     ? 'SPD*1.0*ACC:CZ6055000000000000987466*AM:' + total.toFixed(2) + '*CC:CZK*X-VS:' + vs + '*MSG:' + paymentMessage : '';
-  return {method:method, paid:paid, paidAmount:entry.amount, emailSent:Boolean(entry.emailSent), account:'987466/5500', iban:'CZ6055000000000000987466', amount:total, vs:vs, spd:spd, message:paymentMessage, isTest:isTest};
+  return {method:method, paid:paid, paidAmount:entry.amount, paidAt:paid ? String(entry.at || '') : '', emailSent:Boolean(entry.emailSent), account:'987466/5500', iban:'CZ6055000000000000987466', amount:total, vs:vs, spd:spd, message:paymentMessage, isTest:isTest};
 }
 
 function changeOrderPayment_(payload) {
@@ -1408,15 +1408,45 @@ function changeOrderPayment_(payload) {
   if (Number(payload.expectedTotal) !== Number(order.total) || String(payload.expectedMethod) !== payment.method) {
     throw new Error('Objednávka nebo platba se mezitím změnila. Obnovte objednávky a zkuste to znovu.');
   }
+  let updated = order;
+  let qrEmailSent = false;
+  let qrEmailNotice = '';
   if (method !== payment.method) {
     const timeline = Array.isArray(order.timeline) ? order.timeline.slice() : [];
     timeline.push({type:'payment', at:new Date().toISOString(), method:method, paid:false,
       text:method === 'qr' ? 'Změna platby: QR převodem – čeká na platbu' : 'Změna platby: při vyzvednutí'});
     rows[index][22] = JSON.stringify(timeline);
     sheet.getRange(index + 1, 23).setValue(rows[index][22]);
+    updated = orderFromSheetRow_(rows[index]);
+
+    // Při změně na QR platbu zákazník dostane platební údaje hned. Už není
+    // potřeba hledat ještě druhé tlačítko jen kvůli odeslání QR kódu.
+    if (method === 'qr') {
+      if (isTestOrder_(updated)) {
+        qrEmailNotice = ' TEST objednávce se QR e-mail neposílá.';
+      } else if (!isValidEmail_(updated.email)) {
+        qrEmailNotice = ' U objednávky chybí platný e-mail, QR kód proto nebyl odeslán.';
+      } else {
+        try {
+          sendOrderPaymentQrMail_(updated);
+          qrEmailSent = true;
+          try {
+            updated = recordOrderPaymentQrEmail_(sheet, rows, index, updated);
+            qrEmailNotice = ' QR kód byl odeslán zákazníkovi na ' + updated.email + '.';
+          } catch (recordError) {
+            console.error('QR e-mail byl odeslán, ale záznam do časové osy se nezdařil.', recordError);
+            qrEmailNotice = ' QR kód byl odeslán zákazníkovi, záznam v časové ose se ale nepodařilo uložit.';
+          }
+        } catch (emailError) {
+          console.error('QR e-mail po změně platby se nepodařilo odeslat.', emailError);
+          qrEmailNotice = ' QR e-mail se nepodařilo odeslat. Zkuste jej odeslat znovu u objednávky.';
+        }
+      }
+    }
   }
-  const updated = orderFromSheetRow_(rows[index]);
-  return htmlResponse_(true, method === 'qr' ? 'QR platba je nastavena. Kód můžete uložit nebo odeslat zákazníkovi.' : 'Platba při vyzvednutí je nastavena.', id, {order:updated});
+  return htmlResponse_(true, method === 'qr'
+    ? 'QR platba je nastavena.' + qrEmailNotice
+    : 'Platba při vyzvednutí je nastavena.', id, {order:updated, qrEmailSent:qrEmailSent});
 }
 
 function setCashboxState_(payload) {
@@ -1452,6 +1482,29 @@ function setCashboxState_(payload) {
     {order:orderFromSheetRow_(rows[index])});
 }
 
+function sendOrderPaymentQrMail_(order) {
+  if (isTestOrder_(order)) throw new Error('Testovací objednávce nelze odeslat QR e-mail.');
+  const payment = paymentReceipt_(order);
+  if (order.status === 'Zrušeno' || payment.method !== 'qr' || payment.paid || !payment.qrDataUrl) {
+    throw new Error('Pro tuto objednávku není dostupný QR kód k úhradě.');
+  }
+  if (!isValidEmail_(order.email)) throw new Error('U objednávky chybí platný e-mail zákazníka.');
+  const blob = Utilities.newBlob(Utilities.base64Decode(payment.qrDataUrl.split(',')[1]), 'image/gif', 'QR-' + order.orderNumber + '.gif');
+  MailApp.sendEmail({to:order.email, subject:'QR kód k platbě – objednávka ' + order.orderNumber,
+    body:'Dobrý den,\n\nna základě změny způsobu platby posíláme QR kód k objednávce ' + order.orderNumber + '.\n\nČástka: ' + payment.amount.toFixed(2) + ' Kč\nÚčet: ' + payment.account + '\nVariabilní symbol: ' + payment.vs + '\n\nQR kód najdete v příloze. Pokud jste už zaplatili jiným způsobem, převod znovu nepotvrzujte.\n\n' + CONFIG.BRAND_NAME,
+    htmlBody:'<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;line-height:1.6"><h2>QR platba k objednávce ' + escapeHtml_(order.orderNumber) + '</h2><p>Dobrý den, posíláme Vám QR kód po změně způsobu platby.</p><img src="cid:paymentQr" width="280" height="280" alt="QR platba" style="display:block;max-width:100%;margin:16px auto"><p><b>Částka:</b> ' + payment.amount.toFixed(2) + ' Kč<br><b>Účet:</b> ' + escapeHtml_(payment.account) + '<br><b>Variabilní symbol:</b> ' + escapeHtml_(payment.vs) + '</p><p>Pokud jste již zaplatili jiným způsobem, převod znovu nepotvrzujte.</p><p>' + escapeHtml_(CONFIG.BRAND_NAME) + '</p></div>',
+    inlineImages:{paymentQr:blob}, attachments:[blob], name:CONFIG.BRAND_NAME, replyTo:CONFIG.NOTIFICATION_EMAIL});
+  return payment;
+}
+
+function recordOrderPaymentQrEmail_(sheet, rows, index, order) {
+  const timeline = Array.isArray(order.timeline) ? order.timeline.slice() : [];
+  timeline.push({type:'email', at:new Date().toISOString(), text:'QR kód k platbě odeslán zákazníkovi na ' + order.email});
+  rows[index][22] = JSON.stringify(timeline);
+  sheet.getRange(index + 1, 23).setValue(rows[index][22]);
+  return orderFromSheetRow_(rows[index]);
+}
+
 function sendOrderPaymentQr_(payload) {
   const id = cleanIdentifier_(payload.id, 'ID objednávky');
   const sheet = getOrCreateSheet_(CONFIG.ORDERS_SHEET);
@@ -1459,28 +1512,15 @@ function sendOrderPaymentQr_(payload) {
   const index = rows.findIndex((row, i) => i > 0 && String(row[0]) === id);
   if (index < 1) throw new Error('Objednávka nebyla nalezena.');
   const order = orderFromSheetRow_(rows[index]);
-  if (isTestOrder_(order)) throw new Error('Testovací objednávce nelze odeslat QR e-mail.');
-  const payment = paymentReceipt_(order);
-  if (order.status === 'Zrušeno' || payment.method !== 'qr' || payment.paid || !payment.qrDataUrl) {
-    throw new Error('Pro tuto objednávku není dostupný QR kód k úhradě.');
-  }
   if (Number(payload.expectedTotal) !== Number(order.total)) throw new Error('Cena se změnila. Obnovte objednávky.');
-  if (!isValidEmail_(order.email)) throw new Error('U objednávky chybí platný e-mail zákazníka.');
-  const blob = Utilities.newBlob(Utilities.base64Decode(payment.qrDataUrl.split(',')[1]), 'image/gif', 'QR-' + order.orderNumber + '.gif');
-  MailApp.sendEmail({to:order.email, subject:'QR kód k platbě – objednávka ' + order.orderNumber,
-    body:'Dobrý den,\n\nna základě změny způsobu platby posíláme QR kód k objednávce ' + order.orderNumber + '.\n\nČástka: ' + payment.amount.toFixed(2) + ' Kč\nÚčet: ' + payment.account + '\nVariabilní symbol: ' + payment.vs + '\n\nQR kód najdete v příloze. Pokud jste už zaplatili jiným způsobem, převod znovu nepotvrzujte.\n\n' + CONFIG.BRAND_NAME,
-    htmlBody:'<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;line-height:1.6"><h2>QR platba k objednávce ' + escapeHtml_(order.orderNumber) + '</h2><p>Dobrý den, posíláme Vám QR kód po změně způsobu platby.</p><img src="cid:paymentQr" width="280" height="280" alt="QR platba" style="display:block;max-width:100%;margin:16px auto"><p><b>Částka:</b> ' + payment.amount.toFixed(2) + ' Kč<br><b>Účet:</b> ' + escapeHtml_(payment.account) + '<br><b>Variabilní symbol:</b> ' + escapeHtml_(payment.vs) + '</p><p>Pokud jste již zaplatili jiným způsobem, převod znovu nepotvrzujte.</p><p>' + escapeHtml_(CONFIG.BRAND_NAME) + '</p></div>',
-    inlineImages:{paymentQr:blob}, attachments:[blob], name:CONFIG.BRAND_NAME, replyTo:CONFIG.NOTIFICATION_EMAIL});
+  sendOrderPaymentQrMail_(order);
   try {
-    const timeline = Array.isArray(order.timeline) ? order.timeline.slice() : [];
-    timeline.push({type:'email', at:new Date().toISOString(), text:'QR kód k platbě odeslán zákazníkovi na ' + order.email});
-    rows[index][22] = JSON.stringify(timeline);
-    sheet.getRange(index + 1, 23).setValue(rows[index][22]);
+    const updated = recordOrderPaymentQrEmail_(sheet, rows, index, order);
+    return htmlResponse_(true, 'QR kód byl odeslán zákazníkovi na ' + order.email + '.', id, {order:updated});
   } catch (error) {
     console.error('QR e-mail byl odeslán, ale záznam do časové osy se nezdařil.', error);
     return htmlResponse_(true, 'QR e-mail byl odeslán, záznam v časové ose se ale nepodařilo uložit.', id);
   }
-  return htmlResponse_(true, 'QR kód byl odeslán zákazníkovi na ' + order.email + '.', id, {order:orderFromSheetRow_(rows[index])});
 }
 
 function markBankPayment_(payload) {
@@ -1499,7 +1539,8 @@ function markBankPayment_(payload) {
   if (!entry) {
     entry = {type:'payment', method:'qr', paid:true, amount:order.total, emailSent:false, at:new Date().toISOString(), text:(isTest ? 'TEST – simulace přijetí platby: ' : 'Zaplaceno převodem: ') + order.total + ' Kč'};
     timeline.push(entry);
-    sheet.getRange(index + 1, 23).setValue(JSON.stringify(timeline));
+    rows[index][22] = JSON.stringify(timeline);
+    sheet.getRange(index + 1, 23).setValue(rows[index][22]);
   }
   let message = isTest ? 'TEST: přijetí platby bylo nasimulováno, bez započítání tržby.' : 'Platba je označena jako přijatá.';
   if (!entry.emailSent) {
@@ -1512,14 +1553,18 @@ function markBankPayment_(payload) {
           name:CONFIG.BRAND_NAME, replyTo:CONFIG.NOTIFICATION_EMAIL});
         entry.emailSent = true;
         timeline.push({type:'email', at:new Date().toISOString(), text:'Zákazníkovi odesláno potvrzení přijetí platby'});
-        sheet.getRange(index + 1, 23).setValue(JSON.stringify(timeline));
+        rows[index][22] = JSON.stringify(timeline);
+        sheet.getRange(index + 1, 23).setValue(rows[index][22]);
         message += ' Potvrzení bylo odesláno zákazníkovi.';
       } catch (error) {
         message += ' E-mail se nepodařilo odeslat. Použijte tlačítko Odeslat potvrzení platby znovu.';
       }
     }
   }
-  return htmlResponse_(true, message, order.id, {orders:readOrdersAdminFast_()});
+  return htmlResponse_(true, message, order.id, {
+    order:orderFromSheetRow_(rows[index]),
+    orders:readOrdersAdminFast_()
+  });
 }
 
 // QR vytváříme přímo v aplikaci, bez odesílání platebních údajů cizí službě.
