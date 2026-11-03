@@ -1941,11 +1941,25 @@ function renderInsights() {
   const months = {};
   valid.forEach(entry => {
     const key = (entry.at || "").slice(0,7);
-    if (key) months[key] = (months[key] || 0) + Number(entry.amount || 0);
+    if (!key) return;
+    const row = months[key] || {total:0, orders:new Set()};
+    row.total += Number(entry.amount || 0);
+    row.orders.add(String(entry.orderId || ""));
+    months[key] = row;
   });
-  const entries = Object.entries(months).sort().slice(-12);
-  const max = Math.max(1, ...entries.map(x => x[1]));
-  $("#monthlyRevenue").innerHTML = entries.map(([month,total]) => `<div class="bar-row"><span>${esc(month)}</span><div class="bar-track"><i style="width:${Math.round(total/max*100)}%"></i></div><strong>${money(total)}</strong></div>`).join("") || '<div class="empty">Zatím bez dat.</div>';
+  // Grafy mají vždy celý aktuální kalendářní rok, aby nezmizely měsíce bez objednávek.
+  const currentYear = new Date().getFullYear();
+  const entries = Array.from({length:12}, (_, index) => {
+    const key = `${currentYear}-${String(index + 1).padStart(2, "0")}`;
+    return [key, months[key] || {total:0, orders:new Set()}];
+  });
+  const maxRevenue = Math.max(1, ...entries.map(([, row]) => row.total));
+  $("#monthlyRevenue").innerHTML = entries.map(([month, row]) => `<div class="bar-row"><span>${esc(month)}</span><div class="bar-track"><i style="width:${Math.round(row.total / maxRevenue * 100)}%"></i></div><strong>${money(row.total)}</strong></div>`).join("") || '<div class="empty">Zatím bez dat.</div>';
+  const monthlyOrderCount = $("#monthlyOrderCount");
+  if (monthlyOrderCount) {
+    const maxOrders = Math.max(1, ...entries.map(([, row]) => row.orders.size));
+    monthlyOrderCount.innerHTML = entries.map(([month, row]) => `<div class="bar-row"><span>${esc(month)}</span><div class="bar-track"><i style="width:${Math.round(row.orders.size / maxOrders * 100)}%"></i></div><strong>${row.orders.size}</strong></div>`).join("") || '<div class="empty">Zatím bez dat.</div>';
+  }
 
   const historyRoot = $("#orderHistory");
   if (historyRoot) {
