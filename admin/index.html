@@ -20,7 +20,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Merienda:wght@600;700&display=swap&subset=latin-ext" rel="stylesheet">
   <link rel="preload" href="../assets/config.js?v=364" as="script">
-  <link rel="preload" href="../assets/admin.js?v=383-payment" as="script">
+  <link rel="preload" href="../assets/admin.js?v=391-private-eggs" as="script">
   <link rel="preload" href="../assets/admin-enhancements.js?v=364" as="script">
   <link rel="stylesheet" href="../assets/style.css?v=381-calendar-scroll">
   <link rel="stylesheet" href="../assets/admin-feed.css?v=386">
@@ -149,13 +149,19 @@
       </div>
 
       <div class="admin-form">
-        <p class="settings-note"><strong>Aktuální sklad</strong> je fyzický počet vajec, který máš právě teď, včetně vajec rezervovaných pro zákazníky, ale ještě nevyzvednutých. Při označení objednávky jako Vyzvednuto se vejce ze skladu automaticky odečtou.</p>
+        <p class="settings-note"><strong>Aktuální sklad</strong> je počet vajec určených k prodeji, včetně rezervovaných, ale ještě nevyzvednutých. Vejce ponechaná doma sem nezadávej. Při označení objednávky jako Vyzvednuto se vejce ze skladu automaticky odečtou.</p>
         <div class="form-grid">
           <label><span>Aktuálně fyzicky skladem</span><input id="eggCurrentStock" type="number" min="0" step="1"></label>
           <label><span>Předpokládaná snáška za den</span><input id="eggDailyProduction" type="number" min="0" step="1"></label>
           <label><span>Bezpečnostní rezerva</span><input id="eggSafetyReserve" type="number" min="0" step="1"></label>
           <label><span>Plánovat dní dopředu</span><input id="eggPlanningDays" type="number" min="7" max="365" step="1"></label>
         </div>
+        <p class="settings-note"><strong>Snáška jen pro nás.</strong> V uvedených dnech se nová vejce nezapočítají do skladu pro prodej. Obě data se počítají včetně. Vyzvednutí a stávající objednávky se nemění. Prázdná pole znamenají běžnou snášku.</p>
+        <div class="form-grid">
+          <label><span>Snáška jen pro nás od</span><input id="eggPrivateFrom" type="date" disabled></label>
+          <label><span>Snáška jen pro nás do</span><input id="eggPrivateTo" type="date" disabled></label>
+        </div>
+        <p id="eggPrivateBackendNotice" class="settings-note hidden">Pro nastavení tohoto období nejdřív nasaď aktualizovaný Apps Script.</p>
         <div class="settings-footer">
           <div class="meta">
             <div>Stav skladu je dopočítán k datu <strong id="eggStockDate">—</strong>.</div>
@@ -368,7 +374,7 @@
 </form>
 <script src="../assets/config.js?v=364"></script>
 <script src="../assets/qrcode.js?v=366"></script>
-<script src="../assets/admin.js?v=390-revenue-charts"></script>
+<script src="../assets/admin.js?v=391-private-eggs"></script>
 <script src="../assets/admin-enhancements.js?v=364" data-pdp-admin-enhancements="1"></script>
 <script src="../assets/feed-model.js?v=386"></script>
 <script src="../assets/admin-feed.js?v=386"></script>

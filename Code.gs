@@ -1,5 +1,5 @@
 /**
- * Podprosečské domácí produkty — sdílený backend V3.8.6
+ * Podprosečské domácí produkty — sdílený backend V3.8.7
  * Produkty, objednávky a plánování dostupnosti vajec jsou uloženy v jedné Google Tabulce.
  */
 const CONFIG = Object.freeze({
@@ -156,11 +156,11 @@ function reservationMapFromOrders_(orders, preorderMap) {
 }
 
 function publicPayloadCacheKey_() {
-  return 'public-payload-v350';
+  return 'public-payload-v350-private-eggs';
 }
 
 function publicCatalogCacheKey_() {
-  return 'public-catalog-v310';
+  return 'public-catalog-v310-private-eggs';
 }
 
 function publicReservationIndexPropertyKey_() {
@@ -211,19 +211,52 @@ function settingsMapFromRowsFast_(rows) {
   return map;
 }
 
+// Only calendar days after the stock snapshot contribute new eggs.
+function validEggDateKey_(key) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(key)) return false;
+  const date = new Date(key + 'T12:00:00Z');
+  return !isNaN(date.getTime()) && date.toISOString().slice(0, 10) === key;
+}
+
+function eggPrivatePeriodFromMap_(values) {
+  const privateFrom = normalizeDateKey_(values.EGG_PRIVATE_FROM, '');
+  const privateTo = normalizeDateKey_(values.EGG_PRIVATE_TO, '');
+  return validEggDateKey_(privateFrom) && validEggDateKey_(privateTo) && privateFrom <= privateTo
+    ? {privateFrom: privateFrom, privateTo: privateTo}
+    : {privateFrom:'', privateTo:''};
+}
+
+function isPrivateEggDay_(date, settings) {
+  return Boolean(settings.privateFrom && settings.privateTo &&
+    date >= settings.privateFrom && date <= settings.privateTo);
+}
+
+function privateEggDaysElapsed_(baseDate, today, settings) {
+  if (!settings.privateFrom || !settings.privateTo || baseDate >= today) return 0;
+  const firstAccrualDay = addDaysKey_(baseDate, 1);
+  const from = settings.privateFrom > firstAccrualDay ? settings.privateFrom : firstAccrualDay;
+  const to = settings.privateTo < today ? settings.privateTo : today;
+  return from <= to ? daysBetweenKeys_(from, to) + 1 : 0;
+}
+
 function eggSettingsFromMapFast_(values) {
   const today = todayKey_();
   const dailyProduction = safeInteger_(values.EGG_DAILY_PRODUCTION, CONFIG.DEFAULT_EGG_DAILY_PRODUCTION);
   const storedStock = safeInteger_(values.EGG_STOCK, CONFIG.DEFAULT_EGG_STOCK);
   const storedDate = normalizeDateKey_(values.EGG_STOCK_DATE, today);
   const elapsedDays = Math.max(0, daysBetweenKeys_(storedDate, today));
-  const accruedEggs = elapsedDays * Math.max(0, dailyProduction);
+  const period = eggPrivatePeriodFromMap_(values);
+  const privateDaysElapsed = privateEggDaysElapsed_(storedDate, today, period);
+  const accruedEggs = (elapsedDays - privateDaysElapsed) * Math.max(0, dailyProduction);
 
   return {
     baseStock: Math.max(0, storedStock),
     baseDate: storedDate,
     elapsedDays: elapsedDays,
     accruedEggs: accruedEggs,
+    privateDaysElapsed: privateDaysElapsed,
+    privateFrom: period.privateFrom,
+    privateTo: period.privateTo,
     currentStock: Math.max(0, storedStock + accruedEggs),
     stockDate: today,
     dailyProduction: Math.max(0, dailyProduction),
@@ -466,7 +499,7 @@ function buildEggAvailabilityFromIndexFast_(settings, index) {
   let projectedStock = settings.currentStock;
   for (let indexDay = 0; indexDay <= totalDays; indexDay++) {
     const date = addDaysKey_(today, indexDay);
-    if (indexDay > 0) projectedStock += settings.dailyProduction;
+    if (indexDay > 0 && !isPrivateEggDay_(date, settings)) projectedStock += settings.dailyProduction;
     const reserved = reservations[date] || 0;
     projectedStock -= reserved;
     rows.push({ date: date, reserved: reserved, projectedStock: projectedStock, maxAdditional: 0 });
@@ -518,6 +551,9 @@ function buildPublicPayload_() {
   const reservationIndex = readPublicReservationIndexFast_(catalog.preorderMap);
   const eggSettings = eggSettingsFromMapFast_(catalog.settingsMap);
   const availability = buildEggAvailabilityFromIndexFast_(eggSettings, reservationIndex);
+  // The storefront needs the calculated quantities, not household dates.
+  const {privateFrom, privateTo, privateDaysElapsed, ...publicEggSettings} = availability.settings;
+  availability.settings = publicEggSettings;
   const payload = {
     ok: true,
     version: '3.5.0',
@@ -2113,11 +2149,25 @@ function saveEggSettings_(payload) {
   const safetyReserve = clampInteger_(source.safetyReserve, 0, 100000, 'Bezpečnostní rezerva');
   const planningDays = clampInteger_(source.planningDays, 7, 365, 'Délka plánování');
 
+  // Older admin builds do not send the new fields. Preserve an existing range.
+  const rangeSubmitted = Object.prototype.hasOwnProperty.call(source, 'privateFrom') ||
+    Object.prototype.hasOwnProperty.call(source, 'privateTo');
+  const defaults = rangeSubmitted ? {privateFrom:'', privateTo:''} : readEggSettings_();
+  const privateFrom = rangeSubmitted ? String(source.privateFrom || '').trim() : defaults.privateFrom;
+  const privateTo = rangeSubmitted ? String(source.privateTo || '').trim() : defaults.privateTo;
+  if ((privateFrom || privateTo) &&
+      (!validEggDateKey_(privateFrom) || !validEggDateKey_(privateTo) || privateFrom > privateTo)) {
+    throw new Error('Zadejte platné datum od a do pro období Snáška jen pro nás.');
+  }
+
   const saved = {
     baseStock:currentStock,
     baseDate:todayKey_(),
     elapsedDays:0,
     accruedEggs:0,
+    privateDaysElapsed:0,
+    privateFrom: privateFrom,
+    privateTo: privateTo,
     currentStock: currentStock,
     stockDate: todayKey_(),
     dailyProduction: dailyProduction,
@@ -2243,7 +2293,7 @@ function buildEggAvailability_(excludeOrderId, suppliedOrders, suppliedPreorderM
 
   for (let index = 0; index <= totalDays; index++) {
     const date = addDaysKey_(today, index);
-    if (index > 0) projectedStock += settings.dailyProduction;
+    if (index > 0 && !isPrivateEggDay_(date, settings)) projectedStock += settings.dailyProduction;
     const reserved = reservations[date] || 0;
     projectedStock -= reserved;
     rows.push({
@@ -2272,26 +2322,7 @@ function readEggSettings_() {
   const sheet = getOrCreateSheet_(CONFIG.SETTINGS_SHEET);
   formatSettingsSheet_(sheet);
   seedEggSettings_(sheet);
-  const values = readSettingsMap_(sheet);
-  const today = todayKey_();
-
-  const dailyProduction = safeInteger_(values.EGG_DAILY_PRODUCTION, CONFIG.DEFAULT_EGG_DAILY_PRODUCTION);
-  const storedStock = safeInteger_(values.EGG_STOCK, CONFIG.DEFAULT_EGG_STOCK);
-  const storedDate = normalizeDateKey_(values.EGG_STOCK_DATE, today);
-  const elapsedDays = Math.max(0, daysBetweenKeys_(storedDate, today));
-  const accruedEggs = elapsedDays * Math.max(0, dailyProduction);
-
-  return {
-    baseStock: Math.max(0, storedStock),
-    baseDate: storedDate,
-    elapsedDays: elapsedDays,
-    accruedEggs: accruedEggs,
-    currentStock: Math.max(0, storedStock + accruedEggs),
-    stockDate: today,
-    dailyProduction: Math.max(0, dailyProduction),
-    safetyReserve: Math.max(0, safeInteger_(values.EGG_SAFETY_RESERVE, CONFIG.DEFAULT_EGG_SAFETY_RESERVE)),
-    planningDays: Math.min(365, Math.max(7, safeInteger_(values.EGG_PLANNING_DAYS, CONFIG.DEFAULT_EGG_PLANNING_DAYS)))
-  };
+  return eggSettingsFromMapFast_(readSettingsMap_(sheet));
 }
 
 function writeEggSettings_(settings) {
@@ -2302,7 +2333,9 @@ function writeEggSettings_(settings) {
     {key:'EGG_STOCK_DATE', value:settings.stockDate, description:'Datum, ke kterému platí aktuální sklad', text:true},
     {key:'EGG_DAILY_PRODUCTION', value:settings.dailyProduction, description:'Předpokládaný počet nových vajec za den'},
     {key:'EGG_SAFETY_RESERVE', value:settings.safetyReserve, description:'Počet vajec, který se zákazníkům nenabízí'},
-    {key:'EGG_PLANNING_DAYS', value:settings.planningDays, description:'Kolik dní dopředu lze plánovat'}
+    {key:'EGG_PLANNING_DAYS', value:settings.planningDays, description:'Kolik dní dopředu lze plánovat'},
+    {key:'EGG_PRIVATE_FROM', value:settings.privateFrom || '', description:'Snáška jen pro nás od (včetně)', text:true},
+    {key:'EGG_PRIVATE_TO', value:settings.privateTo || '', description:'Snáška jen pro nás do (včetně)', text:true}
   ]);
   invalidatePublicCatalogCache_();
 }

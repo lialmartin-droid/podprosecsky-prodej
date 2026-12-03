@@ -1,0 +1,36 @@
+PODPROSEČSKÉ DOMÁCÍ PRODUKTY | SNÁŠKA JEN PRO NÁS
+
+Balíček obsahuje jen tři změněné soubory.
+Vychází z hlavní větve repozitáře podprosecsky-prodej, revize 93ff77a.
+
+NASAZENÍ
+1. V existujícím Google Apps Script projektu nahraď hlavní Code.gs souborem
+   z kořene tohoto ZIPu. Historické soubory v google-apps-script/ a ostatní
+   skripty v projektu neměň.
+2. Ulož skript. V Manage deployments / Správa nasazení uprav stávající
+   nasazení typu Web app, vyber New version / Nová verze a nasaď ji.
+   Nevytvářej druhé nasazení: web má dál používat původní adresu /exec.
+3. Na GitHubu nahraď admin/index.html a assets/admin.js ve stejných složkách.
+   Zbytek webu nechej beze změny. Po publikování obnov administraci.
+
+VÁNOČNÍ NASTAVENÍ
+1. Otevři Administrace → Vejce → Snáška jen pro nás.
+2. Od: 23. 12. 2026. Do: 31. 12. 2026. Časové pásmo je Europe/Prague;
+   obě krajní data patří do období.
+3. Pokud byla denní snáška dočasně nastavena na nulu, vrať skutečný odhad
+   snášky. Do aktuálního skladu zadej vejce určená k prodeji včetně těch
+   rezervovaných, ale ještě nevyzvednutých. Nepřičítej vejce pro domácnost.
+4. Ulož nastavení a zkontroluj předpověď. Dny v období mají poznámku
+   „Snáška jen pro nás“. Od 1. 1. 2027 se nová snáška opět přičítá;
+   vejce z vánočních dnů se později nedopočítají.
+
+NA CO SI DÁT POZOR
+- Je to jedno období. Datum vyzvednutí řídí stávající blokace v Nastavení
+  webu; nech ji zapnutou, pokud během svátků nechceš předávat objednávky.
+- Úprava neruší existující objednávky a neblokuje med. Lednové objednávky
+  lze přijímat předem, když na ně vyjde sklad. Pokud už jsou zadané
+  rezervace, po uložení zkontroluj předpověď a případné záporné stavy.
+- Po skončení období nemusíš pole mazat. Až je budeš chtít vymazat nebo
+  přepsat pro jiné období, zkontroluj při ukládání aktuální sklad
+  určený k prodeji. Uložení zároveň potvrzuje nový výchozí stav skladu.
+- Žádné objednávky, data ani nasazení nebyly během vývoje změněny.

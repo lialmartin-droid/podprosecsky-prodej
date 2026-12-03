@@ -26,7 +26,7 @@ let adminOrderRenderLimit = 30;
 let calendarMonthKey = currentPragueDateKey().slice(0, 7);
 const renderedAdminTabs = new Set();
 const customerAssignmentSelection = new Set();
-const ADMIN_CACHE_KEY_PREFIX = "pdp-admin-data-v3-album";
+const ADMIN_CACHE_KEY_PREFIX = "pdp-admin-data-v3-album-private-eggs";
 const ADMIN_VISIT_EXCLUDE_KEY = "pdp-admin-exclude-visits";
 const ADMIN_VISIT_EXCLUDE_PREF_KEY = "pdp-admin-exclude-pref-v1";
 const ADMIN_VISIT_EXCLUDE_COOKIE = "pdp_admin_exclude_visits";
@@ -1882,12 +1882,19 @@ function renderEggSettings() {
   $("#eggDailyProduction").value = eggSettings.dailyProduction;
   $("#eggSafetyReserve").value = eggSettings.safetyReserve;
   $("#eggPlanningDays").value = eggSettings.planningDays;
+  const supportsPrivateEggs = typeof eggSettings.privateFrom === "string" && typeof eggSettings.privateTo === "string";
+  $("#eggPrivateBackendNotice").classList.toggle("hidden", supportsPrivateEggs);
+  $("#eggPrivateFrom").disabled = !supportsPrivateEggs;
+  $("#eggPrivateTo").disabled = !supportsPrivateEggs;
+  $("#eggPrivateFrom").value = supportsPrivateEggs ? eggSettings.privateFrom : "";
+  $("#eggPrivateTo").value = supportsPrivateEggs ? eggSettings.privateTo : "";
   $("#eggStockDate").textContent = localDate(eggSettings.stockDate);
   const accrual = $("#eggAccrualInfo");
   if (accrual) {
     accrual.textContent = eggSettings.elapsedDays > 0
       ? `Od posledního fyzického stavu (${localDate(eggSettings.baseDate)}) automaticky připočteno ${eggSettings.accruedEggs} vajec za ${eggSettings.elapsedDays} ${eggSettings.elapsedDays === 1 ? "den" : "dny"}.`
       : `Fyzický stav byl naposledy potvrzen dnes (${localDate(eggSettings.baseDate)}).`;
+    if (eggSettings.privateDaysElapsed > 0) accrual.textContent += ` Dny bez započtení snášky: ${eggSettings.privateDaysElapsed}.`;
   }
 
   if (eggPlanningRefreshPending) {
@@ -1900,9 +1907,11 @@ function renderEggSettings() {
   }
 
   const days = eggAvailability?.days || [];
+  const privateDay = date => eggSettings.privateFrom && eggSettings.privateTo &&
+    date >= eggSettings.privateFrom && date <= eggSettings.privateTo;
   $("#eggForecast").innerHTML = days.slice(0, 21).map(day => `
     <div class="forecast-row ${day.projectedStock < eggSettings.safetyReserve ? "forecast-warning" : ""}">
-      <div><strong>${localDate(day.date)}</strong><div class="meta">Rezervováno na tento den: ${day.reserved} ks</div></div>
+      <div><strong>${localDate(day.date)}</strong><div class="meta">Rezervováno na tento den: ${day.reserved} ks</div>${privateDay(day.date) ? '<div class="meta">Snáška jen pro nás</div>' : ""}</div>
       <div class="forecast-values">
         <span>Stav po rezervacích <strong>${day.projectedStock}</strong></span>
         <span>Další volná kapacita <strong>${day.maxAdditional}</strong></span>
@@ -2474,6 +2483,12 @@ $("#saveNewProduct").onclick = () => {
 
 $("#saveEggSettings").onclick = () => {
   const button = $("#saveEggSettings");
+  const privateFrom = $("#eggPrivateFrom").value;
+  const privateTo = $("#eggPrivateTo").value;
+  if ((privateFrom || privateTo) && (!privateFrom || !privateTo || privateFrom > privateTo)) {
+    return alert("Vyplň obě data. Konec období nesmí být před začátkem.");
+  }
+  const privatePeriod = $("#eggPrivateFrom").disabled ? {} : { privateFrom, privateTo };
   button.disabled = true;
   button.textContent = "Ukládám…";
 
@@ -2482,6 +2497,7 @@ $("#saveEggSettings").onclick = () => {
       currentStock: Number($("#eggCurrentStock").value),
       dailyProduction: Number($("#eggDailyProduction").value),
       safetyReserve: Number($("#eggSafetyReserve").value),
+      ...privatePeriod,
       planningDays: Number($("#eggPlanningDays").value)
     }
   }, data => {
