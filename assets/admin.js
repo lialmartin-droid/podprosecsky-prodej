@@ -1,5 +1,5 @@
-window.PDP_ADMIN_VERSION = "3.8.3";
-console.info("Podprosečské produkty – admin.js V3.8.3 – platby a kasička");
+window.PDP_ADMIN_VERSION = "3.8.8";
+console.info("Podprosečské produkty – admin.js V3.8.8");
 
 let products = [];
 let orders = [];
@@ -30,7 +30,6 @@ const ADMIN_CACHE_KEY_PREFIX = "pdp-admin-data-v3-album-private-eggs";
 const ADMIN_VISIT_EXCLUDE_KEY = "pdp-admin-exclude-visits";
 const ADMIN_VISIT_EXCLUDE_PREF_KEY = "pdp-admin-exclude-pref-v1";
 const ADMIN_VISIT_EXCLUDE_COOKIE = "pdp_admin_exclude_visits";
-const ADMIN_VISIT_EXCLUSION_SYNCED_KEY = "pdp-admin-exclusion-synced-v1";
 const VISITOR_ID_KEY = "pdp-visitor-id-v1";
 const ADMIN_CACHE_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
 
@@ -107,7 +106,7 @@ function updateVisitExclusionUi(message = "") {
   }
 }
 
-function markThisDeviceAsAdminVisitor(syncBackend = false) {
+function markThisDeviceAsAdminVisitor() {
   let excluded = true;
   try {
     const savedPreference = localStorage.getItem(ADMIN_VISIT_EXCLUDE_PREF_KEY);
@@ -121,29 +120,8 @@ function markThisDeviceAsAdminVisitor(syncBackend = false) {
   } catch (_) {}
   setAdminVisitExclusionCookie(excluded);
   updateVisitExclusionUi();
-  if (syncBackend && token) {
-    let alreadySynced = false;
-    try { alreadySynced = localStorage.getItem(ADMIN_VISIT_EXCLUSION_SYNCED_KEY) === "1"; } catch (_) {}
-    if (alreadySynced) return;
-
-    const visitorId = adminVisitorId();
-    if (visitorId) {
-      post("setVisitExclusion", { visitorId, excluded, removeExisting: excluded }, data => {
-        if (data && data.ok) {
-          try { localStorage.setItem(ADMIN_VISIT_EXCLUSION_SYNCED_KEY, "1"); } catch (_) {}
-          visitStats = data.visitStats || visitStats;
-          updateVisitExclusionUi(excluded
-            ? "Toto zařízení je vyloučeno. Jeho dřívější testovací návštěvy byly odstraněny."
-            : "Toto zařízení se započítává do návštěvnosti podle uloženého nastavení.");
-          renderStats();
-          markAdminTabsDirty("insightsTab");
-          if (activeAdminTabId() === "insightsTab") renderAdminTab("insightsTab", true);
-          saveAdminCache(currentAdminState());
-          window.dispatchEvent(new CustomEvent("pdp:visit-stats-updated"));
-        }
-      });
-    }
-  }
+  // Keep the local analytics exclusion without queuing a full historical
+  // stats rebuild ahead of login/settings. The Statistics switch still syncs it.
 }
 
 function dataSelector(name, value) {
@@ -449,10 +427,13 @@ function processPostQueue() {
     return;
   }
 
+  job.requestId = Array.from(crypto.getRandomValues(new Uint8Array(16)),
+    byte => byte.toString(16).padStart(2, "0")).join("");
   activePost = job;
   const form = $("#adminBackendForm");
   form.action = endpoint;
   $("#adminAction").value = job.action;
+  $("#adminRequestId").value = job.requestId;
   $("#adminToken").value = token;
   $("#adminPayload").value = JSON.stringify(job.payload);
 
@@ -462,7 +443,9 @@ function processPostQueue() {
     activePost = null;
     job.callback({
       ok: false,
-      message: "Server odpovídá pomalu. Obnovte administraci a zkontrolujte, zda se změna už uložila. Pokud ne, zkuste akci znovu."
+      message: job.action === "login"
+        ? "Server nepotvrdil přihlášení včas. Zkuste se přihlásit znovu."
+        : "Server nepotvrdil uložení včas. Než změnu zkusíte uložit znovu, obnovte administraci a ověřte, jestli už není uložená."
     });
     postCooldown = true;
     setTimeout(() => {
@@ -488,7 +471,8 @@ function isTrustedAppsScriptOrigin(origin) {
 
 window.addEventListener("message", event => {
   const data = event.data;
-  if (!data || data.type !== "PDP_BACKEND_RESULT" || !activePost) return;
+  if (!data || data.type !== "PDP_BACKEND_RESULT" || !activePost ||
+      data.adminRequestId !== activePost.requestId) return;
 
   // Apps Script zobrazuje HtmlService odpověď uvnitř vlastního vnořeného iframe.
   // Zdroj zprávy proto nemusí být přímo adminSubmitFrame.contentWindow.
@@ -594,17 +578,17 @@ function login() {
     setAdminRole("owner");
     sessionStorage.setItem("pdp-admin-token", token);
     localStorage.removeItem(LIMITED_ACCESS_TOKEN_KEY);
-    markThisDeviceAsAdminVisitor(true);
+    markThisDeviceAsAdminVisitor();
     $("#adminPassword").value = "";
 
-    // V3.2 vrací přihlášení i první aktuální data jedním požadavkem.
+    // Accept a bundled response for clients or deployments that still use it.
     if (data.adminData && data.adminData.ok) {
       applyAdminData(data.adminData);
       setAdminRefreshState("");
       return;
     }
 
-    // Záložní postup pro krátký přechod, kdy ještě běží starší backend.
+    // The session is ready even if the table is not responding yet.
     const cacheShown = loadAdminCache();
     if (!cacheShown) {
       showApp();
@@ -698,11 +682,8 @@ function loadData(background = false) {
     if (finished || requestId !== adminDataRequestId) return;
     finished = true;
     cleanup();
-    if (products.length || orders.length) {
-      setAdminRefreshState(message || "Aktuální data se nepodařilo načíst. Zobrazuji poslední uložený stav.");
-    } else {
-      showLogin(message || "Nepodařilo se načíst administraci.");
-    }
+    showApp();
+    setAdminRefreshState(message || "Aktuální data se nepodařilo načíst. Obnovte stránku, přihlášení zůstává platné.");
   };
 
   window[callbackName] = data => {
@@ -710,17 +691,22 @@ function loadData(background = false) {
     finished = true;
     cleanup();
     if (!data || !data.ok) {
-      clearCurrentAccess();
-      return showLogin(data?.message || "Přihlaste se znovu.");
+      if (data?.code === "SESSION_EXPIRED" || data?.message === "Přihlášení vypršelo. Přihlaste se znovu.") {
+        clearCurrentAccess();
+        return showLogin(data.message);
+      }
+      showApp();
+      setAdminRefreshState("Aktuální data se nepodařilo načíst. Obnovte stránku, přihlášení zůstává platné.");
+      return;
     }
 
     applyAdminData(data);
     setAdminRefreshState("");
   };
 
-  timeoutId = window.setTimeout(() => fail("Server odpovídá pomalu. Zobrazuji poslední uložený stav."), 25000);
+  timeoutId = window.setTimeout(() => fail("Načítání objednávek trvá příliš dlouho. Obnovte stránku, přihlášení zůstává platné."), 25000);
   script.src = `${endpoint}?action=adminData&token=${encodeURIComponent(token)}&callback=${encodeURIComponent(callbackName)}&t=${Date.now()}`;
-  script.onerror = () => fail("Aktuální data se nepodařilo načíst. Zobrazuji poslední uložený stav.");
+  script.onerror = () => fail("Aktuální data se nepodařilo načíst. Obnovte stránku, přihlášení zůstává platné.");
   document.head.appendChild(script);
 }
 
@@ -2537,7 +2523,13 @@ $("#saveBusinessSettings").onclick = () => {
     pauseMessage: $("#pauseMessage").value,
     dailyOrderLimit: Number($("#dailyOrderLimit").value) || 0
   };
+  const button = $("#saveBusinessSettings");
+  const originalLabel = button.textContent;
+  button.disabled = true;
+  button.textContent = "Ukládám…";
   post("saveBusinessSettings", { settings }, data => {
+    button.disabled = false;
+    button.textContent = originalLabel;
     if (!data.ok) return alert(data.message);
     businessSettings = data.settings || settings;
     markAdminTabsDirty("settingsTab");
@@ -2583,7 +2575,6 @@ if (excludeMyVisits) {
         updateVisitExclusionUi(data.message || "Nastavení se nepodařilo uložit.");
         return;
       }
-      try { localStorage.setItem(ADMIN_VISIT_EXCLUSION_SYNCED_KEY, "1"); } catch (_) {}
       visitStats = data.visitStats || visitStats;
       updateVisitExclusionUi(excluded
         ? "Toto zařízení je vyloučeno. Jeho dřívější návštěvy byly odstraněny."
@@ -2602,7 +2593,7 @@ const limitedAccessCode = limitedAccessCodeFromUrl();
 if (limitedAccessCode) {
   claimLimitedAccess(limitedAccessCode);
 } else if (token) {
-  markThisDeviceAsAdminVisitor(true);
+  markThisDeviceAsAdminVisitor();
   const cacheShown = loadAdminCache();
   if (!cacheShown) {
     showApp();

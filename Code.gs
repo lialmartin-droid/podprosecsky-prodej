@@ -1,5 +1,5 @@
 /**
- * Podprosečské domácí produkty — sdílený backend V3.8.7
+ * Podprosečské domácí produkty — sdílený backend V3.8.8
  * Produkty, objednávky a plánování dostupnosti vajec jsou uloženy v jedné Google Tabulce.
  */
 const CONFIG = Object.freeze({
@@ -231,9 +231,17 @@ function isPrivateEggDay_(date, settings) {
     date >= settings.privateFrom && date <= settings.privateTo);
 }
 
+// These inputs are already Prague calendar dates, not timestamps. Advancing
+// by UTC date preserves the calendar across DST without a Sheets/Utilities call per day.
+function addEggCalendarDays_(key, days) {
+  const d = new Date(key + 'T12:00:00Z');
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
 function privateEggDaysElapsed_(baseDate, today, settings) {
   if (!settings.privateFrom || !settings.privateTo || baseDate >= today) return 0;
-  const firstAccrualDay = addDaysKey_(baseDate, 1);
+  const firstAccrualDay = addEggCalendarDays_(baseDate, 1);
   const from = settings.privateFrom > firstAccrualDay ? settings.privateFrom : firstAccrualDay;
   const to = settings.privateTo < today ? settings.privateTo : today;
   return from <= to ? daysBetweenKeys_(from, to) + 1 : 0;
@@ -482,7 +490,7 @@ function updatePublicReservationIndexFast_(oldOrder, newOrder, preorderMap) {
 
 function buildEggAvailabilityFromIndexFast_(settings, index) {
   const today = todayKey_();
-  const horizonEnd = addDaysKey_(today, settings.planningDays);
+  const horizonEnd = addEggCalendarDays_(today, settings.planningDays);
   const reservations = {};
   let calculationEnd = horizonEnd;
 
@@ -498,7 +506,7 @@ function buildEggAvailabilityFromIndexFast_(settings, index) {
   const rows = [];
   let projectedStock = settings.currentStock;
   for (let indexDay = 0; indexDay <= totalDays; indexDay++) {
-    const date = addDaysKey_(today, indexDay);
+    const date = addEggCalendarDays_(today, indexDay);
     if (indexDay > 0 && !isPrivateEggDay_(date, settings)) projectedStock += settings.dailyProduction;
     const reserved = reservations[date] || 0;
     projectedStock -= reserved;
@@ -808,7 +816,7 @@ function doGet(e) {
     });
   } catch (error) {
     console.error(error);
-    return jsonpResponse_(e, { ok: false, message: error.message || 'Chyba serveru.' });
+    return jsonpResponse_(e, { ok: false, code: error.code || '', message: error.message || 'Chyba serveru.' });
   }
 }
 
@@ -823,7 +831,20 @@ function withMutationLock_(callback, timeoutMs) {
   }
 }
 
+let adminPostRequestId_ = '';
+
 function doPost(e) {
+  const candidate = String(e && e.parameter && e.parameter.adminRequestId || '');
+  const previous = adminPostRequestId_;
+  adminPostRequestId_ = /^[a-f0-9]{32}$/.test(candidate) ? candidate : '';
+  try {
+    return dispatchPost_(e);
+  } finally {
+    adminPostRequestId_ = previous;
+  }
+}
+
+function dispatchPost_(e) {
   try {
     const action = cleanText_(e && e.parameter && e.parameter.action || 'createOrder', 40);
     const payload = JSON.parse(e && e.parameter && e.parameter.payload || '{}');
@@ -1372,18 +1393,10 @@ function login_(payload) {
   const token = Utilities.getUuid().replace(/-/g, '');
   const sessionVersion = getSessionVersion_();
   CacheService.getScriptCache().put('session:' + token, sessionVersion, CONFIG.SESSION_SECONDS);
-  let adminData = null;
-  try {
-    // Přihlášení i první aktuální data vracíme jedním požadavkem.
-    adminData = buildAdminPayload_('owner');
-  } catch (error) {
-    // Platné přihlášení nesmí selhat jen proto, že byla tabulka na okamžik pomalá.
-    console.error('První administrativní data se nepodařilo připojit k přihlášení.', error);
-  }
+  // Credentials are checked without waiting for orders, catalog or album.
   return htmlResponse_(true, 'Přihlášení bylo úspěšné.', '', {
     token:token,
-    role:'owner',
-    adminData:adminData
+    role:'owner'
   });
 }
 
@@ -1391,7 +1404,9 @@ function requireToken_(token) {
   const cachedVersion = token ? CacheService.getScriptCache().get('session:' + token) : '';
   if (cachedVersion && cachedVersion === getSessionVersion_()) return {role:'owner'};
 
-  throw new Error('Přihlášení vypršelo. Přihlaste se znovu.');
+  const error = new Error('Přihlášení vypršelo. Přihlaste se znovu.');
+  error.code = 'SESSION_EXPIRED';
+  throw error;
 }
 
 function getSessionVersion_() {
@@ -2266,7 +2281,7 @@ function publicEggAvailability_() {
 function buildEggAvailability_(excludeOrderId, suppliedOrders, suppliedPreorderMap, suppliedSettings) {
   const settings = suppliedSettings || readEggSettings_();
   const today = todayKey_();
-  const horizonEnd = addDaysKey_(today, settings.planningDays);
+  const horizonEnd = addEggCalendarDays_(today, settings.planningDays);
   const reservations = {};
   let calculationEnd = horizonEnd;
   const orders = Array.isArray(suppliedOrders) ? suppliedOrders : readOrdersForAvailability_();
@@ -2292,7 +2307,7 @@ function buildEggAvailability_(excludeOrderId, suppliedOrders, suppliedPreorderM
   let projectedStock = settings.currentStock;
 
   for (let index = 0; index <= totalDays; index++) {
-    const date = addDaysKey_(today, index);
+    const date = addEggCalendarDays_(today, index);
     if (index > 0 && !isPrivateEggDay_(date, settings)) projectedStock += settings.dailyProduction;
     const reserved = reservations[date] || 0;
     projectedStock -= reserved;
@@ -2319,10 +2334,9 @@ function buildEggAvailability_(excludeOrderId, suppliedOrders, suppliedPreorderM
 }
 
 function readEggSettings_() {
-  const sheet = getOrCreateSheet_(CONFIG.SETTINGS_SHEET);
-  formatSettingsSheet_(sheet);
-  seedEggSettings_(sheet);
-  return eggSettingsFromMapFast_(readSettingsMap_(sheet));
+  // setup() seeds the keys. Reading stock during a save should do one read
+  // instead of formatting the tab and scanning it again for every key.
+  return eggSettingsFromMapFast_(settingsMapFromRowsFast_(publicSheetRowsFast_(CONFIG.SETTINGS_SHEET)));
 }
 
 function writeEggSettings_(settings) {
@@ -2337,6 +2351,7 @@ function writeEggSettings_(settings) {
     {key:'EGG_PRIVATE_FROM', value:settings.privateFrom || '', description:'Snáška jen pro nás od (včetně)', text:true},
     {key:'EGG_PRIVATE_TO', value:settings.privateTo || '', description:'Snáška jen pro nás do (včetně)', text:true}
   ]);
+  SpreadsheetApp.flush();
   invalidatePublicCatalogCache_();
 }
 
@@ -2842,6 +2857,7 @@ function saveBusinessSettings_(payload) {
     {key:'PAUSE_MESSAGE', value:saved.pauseMessage, description:'Upozornění při blokaci vyzvednutí', text:true},
     {key:'DAILY_ORDER_LIMIT', value:saved.dailyOrderLimit, description:'Maximum objednávek na den'}
   ]);
+  SpreadsheetApp.flush();
   invalidatePublicCatalogCache_();
   return htmlResponse_(true, 'Nastavení webu bylo uloženo.', '', { settings:saved });
 }
@@ -4433,6 +4449,7 @@ function setSettingsBatch_(sheet, entries) {
     if (row[0] !== '') rowByKey[String(row[0])] = index;
   });
 
+  let formatChanged = false;
   source.forEach(item => {
     const key = String(item.key);
     let index = Object.prototype.hasOwnProperty.call(rowByKey, key) ? rowByKey[key] : -1;
@@ -4445,13 +4462,16 @@ function setSettingsBatch_(sheet, entries) {
     rows[index][0] = key;
     rows[index][1] = item.text ? String(item.value == null ? '' : item.value) : item.value;
     rows[index][2] = String(item.description || '');
-    if (item.text) formats[index][1] = '@';
+    if (item.text && formats[index][1] !== '@') {
+      formats[index][1] = '@';
+      formatChanged = true;
+    }
   });
 
   const target = sheet.getRange(2, 1, rows.length, 3);
   // Textový formát musí být nastavený před hodnotami, jinak by Sheets mohl
   // řetězec 2026-08-19 převést na datum a později změnit jeho význam.
-  target.setNumberFormats(formats);
+  if (formatChanged) target.setNumberFormats(formats);
   target.setValues(rows);
 }
 
@@ -4610,6 +4630,7 @@ function htmlResponse_(ok, message, id, extra) {
     message: message,
     id: id
   }, extra || {});
+  if (adminPostRequestId_) result.adminRequestId = adminPostRequestId_;
 
   const resultJson = JSON.stringify(result)
     .replace(/</g, '\\u003c')
